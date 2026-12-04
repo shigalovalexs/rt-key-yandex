@@ -1,0 +1,8 @@
+{
+  "flat_id": 12345,
+  "devices": [
+    {"id": 1001, "name": "Подъезд улица", "code": true, "smart_home": true, "camera_uid": "00000000-0000-4000-8000-000000000001"},
+    {"id": 1002, "name": "Подъезд двор", "code": true, "smart_home": true, "camera_uid": "00000000-0000-4000-8000-000000000002"},
+    {"id": 1003, "name": "Калитка", "code": true, "smart_home": false}
+  ]
+}
