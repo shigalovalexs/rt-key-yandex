@@ -276,7 +276,7 @@ def discovery_payload(allowed_devices):
         devices.append({
             "id": yandex_id,
             "name": device["name"],
-            "type": "devices.types.camera" if has_camera else "devices.types.openable",
+            "type": "devices.types.openable.intercom",
             "capabilities": capabilities,
             "properties": [],
         })
