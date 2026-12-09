@@ -1,76 +1,23 @@
+import base64
+import hmac
 import json
 import os
-import re
-from datetime import datetime
-from time import monotonic, sleep
-from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
-from zoneinfo import ZoneInfo
+import uuid
+from time import time
 
-RT_BASE_URL = "https://household.key.rt.ru"
-RT_CAMERAS_URL = "https://keyapis.key.rt.ru/vc/api/v1/camera_video_data/list"
+from common import fetch_json, log_error, intercom_id, is_door_open
+from rostelecom import get_intercoms, open_door, get_or_create_temporary_code, camera_stream_url
+from decrypt_push import decrypt_push
+from push_config import push_secret
+
 ON_OFF_CAPABILITY = "devices.capabilities.on_off"
 VIDEO_STREAM_CAPABILITY = "devices.capabilities.video_stream"
-CODE_COMMANDS = {
-    "создай код",
-    "создать код",
-    "новый код",
-    "выпусти код",
-    "сгенерируй код",
-    "новый код открытия двери",
-}
-
-
-class NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-opener = build_opener(NoRedirectHandler())
-
-
-# Утилиты
-
-
-def log_error(context, exc):
-    status = getattr(exc, "code", None)
-    note = " (проверьте токен)" if status == 401 else ""
-    print(f"{context}: {type(exc).__name__} {status or ''}{note}".strip())
-
-
-def fetch_json(url, method="GET", headers=None, body=None, timeout=1.2):
-    request = Request(url, data=body, headers=headers or {}, method=method)
-
-    with opener.open(request, timeout=timeout) as response:
-        raw_body = response.read(2_000_000)
-
-    return json.loads(raw_body) if raw_body.strip() else None
-
-
-def is_dry_run():
-    return os.getenv("DRY_RUN", "1") != "0"
-
-
-def normalize_text(text):
-    return " ".join(re.findall(r"[а-яa-z0-9]+", text.lower().replace("ё", "е")))
-
-
-def load_config():
-    cfg = json.loads(os.environ["RT_CONFIG"])
-    device_ids = [int(d["id"]) for d in cfg["devices"]]
-    if int(cfg["flat_id"]) <= 0 or not device_ids:
-        raise ValueError("Invalid configuration")
-    if cfg.get("cameras"):
-        raise ValueError("Move cameras to devices[].camera_uid")
-    if min(device_ids) <= 0 or len(set(device_ids)) != len(device_ids):
-        raise ValueError("Invalid device IDs")
-    for device in cfg["devices"]:
-        for flag in ("code", "smart_home"):
-            if flag in device and type(device[flag]) is not bool:
-                raise ValueError(f"Invalid {flag}")
-    return cfg
-
-
+PUSH_MAX_AGE_SECONDS = 60
+PUSH_CLOCK_SKEW_SECONDS = 10
+PUSH_DEDUP_SECONDS = 300
+PUSH_MAX_BODY_LENGTH = 100000
+EVENT_PROPERTY = "devices.properties.event"
+METER_PROPERTY = "devices.properties.float"
 # Авторизация
 
 
@@ -93,179 +40,20 @@ def is_authorized(token):
         return False
 
 
-# Ростелеком Ключ
-
-
-def rt_headers():
-    token = os.environ["RT_ACCESS_TOKEN"].strip().removeprefix("Bearer ")
-    return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-
-
-def rt_request(path, method="GET", payload=None):
-    headers = rt_headers()
-    body = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        body = json.dumps(payload).encode()
-    response = fetch_json(RT_BASE_URL + path, method, headers, body, timeout=1.3)
-    if isinstance(response, dict) and response.get("error"):
-        raise ValueError(f"RT API rejected {method}")
-    return response
-
-
-def open_door(device_id):
-    if int(device_id) not in {int(d["id"]) for d in load_config()["devices"]}:
-        raise ValueError("Unknown lock")
-    if is_dry_run():
-        print(f"DRY RUN: open {int(device_id)}")
-    else:
-        rt_request(f"/api/v2/app/devices/{int(device_id)}/open", "POST")
-
-
-def generate_code():
-    cfg = load_config()
-    flat_id = int(cfg["flat_id"])
-    code_device_ids = [int(d["id"]) for d in cfg["devices"] if d.get("code", True)]
-
-    if not code_device_ids:
-        raise ValueError("No code devices")
-    if is_dry_run():
-        return {"code": "00000"}
-
-    started = monotonic()
-    rt_request(f"/api/v2/app/flats/{flat_id}/intercode", "DELETE")
-    print(f"RT DELETE OK: {monotonic() - started:.2f}s")
-
-    # Удаление на стороне РТ может завершаться не сразу.
-    sleep(0.5)
-
-    started = monotonic()
-    response = rt_request(
-        "/api/v3/app/devices/codes/generate",
-        "POST",
-        {"flat_id": flat_id, "devices_ids": code_device_ids},
-    )
-    code_data = response["data"]
-    code = str(code_data.get("code", ""))
-
-    if not re.fullmatch(r"[0-9]{1,32}", code):
-        raise ValueError("Unexpected code")
-
-    code_data["code"] = code
-    print(f"RT GENERATE OK: {monotonic() - started:.2f}s")
-    return code_data
-
-
-def camera_stream_url(camera_uid):
-    cameras = fetch_json(
-        RT_CAMERAS_URL,
-        headers=rt_headers(),
-        timeout=1.5,
-    )["data"]
-
-    camera = next(c for c in cameras if c["uid"] == camera_uid)
-
-    server = urlsplit(camera["streamerUrl"])
-    if (
-        server.scheme != "https"
-        or not server.hostname
-        or not server.hostname.endswith(".camera.rt.ru")
-        or server.username
-        or server.password
-    ):
-        raise ValueError("Unexpected camera server")
-    server_url = f"{server.scheme}://{server.netloc}"
-
-    query = urlencode({
-        "mp4-fragment-length": "0.5",
-        "mp4-use-speed": "0",
-        "mp4-afiller": "1",
-        "token": camera["streamerToken"],
-    })
-
-    return f"{server_url}/stream/{camera_uid}/live.mp4?{query}"
-
-
-# Диалог Алисы
-
-
-def alice_reply(text, end_session=False, tts=None):
-    response = {"text": text, "end_session": end_session}
-    if tts:
-        response["tts"] = tts
-    return {"version": "1.0", "response": response}
-
-
-def new_code_reply():
-    code_data = generate_code()
-    if is_dry_run():
-        return alice_reply("Тестовый код: 00000.", True)
-
-    code = code_data["code"]
-    text = f"Новый временный код: {code}."
-    if code_data.get("expires_at"):
-        try:
-            local_tz = ZoneInfo(os.getenv("RT_TIMEZONE", "Europe/Moscow"))
-            expires_at = datetime.fromisoformat(code_data["expires_at"].replace("Z", "+00:00"))
-            text += f" Действует до {expires_at.astimezone(local_tz):%d.%m.%Y %H:%M}."
-        except (ValueError, TypeError, AttributeError, KeyError) as exc:
-            log_error("RT expiry", exc)
-
-    return alice_reply(text, True, tts="Новый временный код: " + " ".join(code) + ".")
-
-
-def open_door_reply(lock_name):
-    devices = load_config()["devices"]
-    matches = [d for d in devices if normalize_text(d["name"]) == lock_name]
-    if len(matches) != 1:
-        return alice_reply("Доступные замки: " + ", ".join(d["name"] for d in devices))
-
-    device = matches[0]
-    open_door(device["id"])
-    if is_dry_run():
-        return alice_reply("Тест: дверь не открывалась.", True)
-    return alice_reply(f"Команда открытия отправлена: {device['name']}.", True)
-
-
-def handle_dialog(event):
-    token = event.get("session", {}).get("user", {}).get("access_token")
-    if not token:
-        if "account_linking" in event.get("meta", {}).get("interfaces", {}):
-            return {"version": "1.0", "start_account_linking": {}}
-        return alice_reply("Сначала привяжите аккаунт.", True)
-
-    if not is_authorized(token):
-        return alice_reply("Нет доступа.", True)
-
-    command = normalize_text(event.get("request", {}).get("command", ""))
-    try:
-        if command in CODE_COMMANDS:
-            return new_code_reply()
-        if command.startswith(("открой ", "открыть ")):
-            return open_door_reply(command.split(" ", 1)[1])
-        return alice_reply("Скажите: открой и название замка, или создай код.")
-    except Exception as exc:
-        log_error("RT error", exc)
-        return alice_reply(
-            "Не удалось подтвердить выполнение. Проверьте приложение Ключ перед повтором.",
-            True,
-        )
-
-
 # Умный дом
 
 
 def discovery_payload(allowed_devices):
     devices = []
     for yandex_id, device in allowed_devices.items():
-        has_camera = bool(device.get("camera_uid"))
         capabilities = [{
             "type": ON_OFF_CAPABILITY,
-            "retrievable": False,
+            "retrievable": True,
             "reportable": False,
-            "parameters": {"split": True},
+            "parameters": {"split": False},
         }]
-        if has_camera:
+
+        if device.get("camera_uid"):
             capabilities.append({
                 "type": VIDEO_STREAM_CAPABILITY,
                 "retrievable": False,
@@ -278,9 +66,51 @@ def discovery_payload(allowed_devices):
             "name": device["name"],
             "type": "devices.types.openable.intercom",
             "capabilities": capabilities,
-            "properties": [],
+            # Событие звонка поступает через PUSH.
+            "properties": [{
+                "type": EVENT_PROPERTY,
+                "retrievable": False,
+                "reportable": True,
+                "parameters": {"instance": "button", "events": [{"value": "click"}]},
+            }, {
+                "type": METER_PROPERTY,
+                "retrievable": True,
+                "reportable": False,
+                "parameters": {"instance": "meter"},
+            }],
         })
     return {"user_id": os.environ["YANDEX_USER_ID"], "devices": devices}
+
+
+def device_state(yandex_id, device, meter_value):
+    result = {
+        "id": yandex_id,
+        "capabilities": [
+            {
+                "type": ON_OFF_CAPABILITY,
+                "state": {"instance": "on", "value": is_door_open(device["id"])},
+            },
+        ],
+    }
+
+    if meter_value is not None:
+        result["properties"] = [{
+            "type": METER_PROPERTY,
+            "state": {"instance": "meter", "value": meter_value},
+        }]
+    return result
+
+
+def read_meter_value():
+    """Получить общий код для всех домофонов; None означает ошибку."""
+    if os.getenv("METER_TEST_MODE", "0") == "1":
+        return 12345
+    try:
+        code = get_or_create_temporary_code()
+        return int(code) if code else 0
+    except Exception as error:
+        log_error("Meter query", error)
+        return None
 
 
 def action_error(yandex_id, error_code):
@@ -307,15 +137,16 @@ def run_actions(requested_devices, allowed_devices):
     state = capability.get("state", {})
     instance = state.get("instance")
     value = state.get("value")
-    camera_uid = device.get("camera_uid")
     cap_state = {"instance": instance, "action_result": {"status": "DONE"}}
 
     try:
-        if cap_type == VIDEO_STREAM_CAPABILITY and camera_uid and instance == "get_stream":
+        if cap_type == VIDEO_STREAM_CAPABILITY and instance == "get_stream" and device.get("camera_uid"):
             if not isinstance(value, dict) or "hls" not in value.get("protocols", []):
                 return [action_error(yandex_id, "INVALID_ACTION")]
-            # Прямой fMP4 уже проверен пользователем в приложении Яндекса.
-            cap_state["value"] = {"stream_url": camera_stream_url(camera_uid), "protocol": "hls"}
+            cap_state["value"] = {
+                "stream_url": camera_stream_url(device["camera_uid"]),
+                "protocol": "hls",
+            }
         elif cap_type == ON_OFF_CAPABILITY and instance == "on" and value is True:
             print(f"SMART HOME: open request {yandex_id}")
             open_door(device["id"])
@@ -348,11 +179,14 @@ def handle_smart_home(event):
     if not is_authorized(token):
         return {**response, "payload": {"error_code": "ACCOUNT_LINKING_ERROR"}}
 
-    allowed_devices = {
-        f"rt-intercom-{d['id']}": d
-        for d in load_config()["devices"]
-        if d.get("smart_home", True)
-    }
+    try:
+        allowed_devices = {
+            intercom_id(device["id"]): device
+            for device in get_intercoms(force_refresh=request_type == "discovery")
+        }
+    except Exception as exc:
+        log_error("Intercom list", exc)
+        return {**response, "payload": {"error_code": "INTERNAL_ERROR"}}
 
     requested_devices = event.get("payload", {}).get("devices", [])
 
@@ -360,14 +194,17 @@ def handle_smart_home(event):
         payload = discovery_payload(allowed_devices)
 
     elif request_type == "query":
-        payload = {
-            "devices": [
-                {"id": d.get("id", ""), "capabilities": []}
-                if d.get("id") in allowed_devices
-                else {"id": d.get("id", ""), "error_code": "DEVICE_NOT_FOUND"}
-                for d in requested_devices
-            ]
-        }
+        payload = {"devices": []}
+        meter_value = None
+        if any(device.get("id") in allowed_devices for device in requested_devices):
+            meter_value = read_meter_value()
+        for requested_device in requested_devices:
+            device_id = requested_device.get("id", "")
+            if device_id in allowed_devices:
+                state = device_state(device_id, allowed_devices[device_id], meter_value)
+            else:
+                state = {"id": device_id, "error_code": "DEVICE_NOT_FOUND"}
+            payload["devices"].append(state)
 
     elif request_type == "action":
         payload = {"devices": run_actions(requested_devices, allowed_devices)}
@@ -378,17 +215,142 @@ def handle_smart_home(event):
     return {**response, "payload": payload}
 
 
+# Входящие вызовы Ростелекома
+
+
+def send_button_click(device_id):
+    yandex_id = intercom_id(device_id)
+    if os.getenv('PUSH_DRY_RUN', '1') != '0':
+        print(f'PUSH DRY RUN: {yandex_id}')
+        return
+    url = ('https://dialogs.yandex.net/api/v1/skills/'
+           + os.environ['YANDEX_SKILL_ID'] + '/callback/state')
+    payload = {
+        'ts': time(),
+        'payload': {
+            'user_id': os.environ['YANDEX_USER_ID'],
+            'devices': [{
+                'id': yandex_id,
+                'properties': [{
+                    'type': EVENT_PROPERTY,
+                    'state': {'instance': 'button', 'value': 'click'},
+                }],
+            }],
+        },
+    }
+    result = fetch_json(
+        url, method='POST',
+        headers={'Authorization': 'OAuth ' + os.environ['YANDEX_CALLBACK_TOKEN'],
+                 'Content-Type': 'application/json'},
+        body=json.dumps(payload).encode(), timeout=3.0)
+    if not isinstance(result, dict) or result.get('status') != 'ok':
+        raise RuntimeError('Callback rejected or unexpected response')
+    print(f'BUTTON CLICK OK: {yandex_id}')
+
+
+def reserve_push(device_id, request_id):
+    # Локальная дедупликация: атомарное резервирование в одном экземпляре.
+    directory = os.path.join('/tmp', 'rt-push-seen')
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    for entry in os.scandir(directory):
+        try:
+            if time() - entry.stat().st_mtime > PUSH_DEDUP_SECONDS:
+                os.unlink(entry.path)
+        except FileNotFoundError:
+            pass
+    path = os.path.join(directory, f'{device_id}-{request_id}')
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        return None
+    return path
+
+
+def process_rt_push(payload):
+    data = payload.get('data')
+    if not isinstance(data, dict) or data.get('push_type') != 'wss':
+        return 'ignored'
+    device_id = int(data['device_id'])
+    request_id = str(uuid.UUID(data['request_id']))
+    age = time() - int(data['call_created_at']) / 1000
+    if not -PUSH_CLOCK_SKEW_SECONDS <= age <= PUSH_MAX_AGE_SECONDS:
+        return 'expired'
+    allowed = {int(device['id']) for device in get_intercoms()}
+    if device_id not in allowed:
+        return 'unknown_device'
+    path = reserve_push(device_id, request_id)
+    if path is None:
+        return 'duplicate'
+    try:
+        send_button_click(device_id)
+    except Exception:
+        # Разрешаем повтор доставки; таймаут callback может дать дубль.
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        raise
+    return 'ok'
+
+
+def push_response(status, result):
+    return {'statusCode': status, 'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'status': result})}
+
+
+def handle_rt_push(event, headers):
+    secret = push_secret()
+    params = event.get('queryStringParameters') or {}
+    supplied = params.get('push_secret', '')
+    if (len(secret) < 32 or not isinstance(supplied, str)
+            or not hmac.compare_digest(secret.encode(), supplied.encode())):
+        return push_response(403, 'forbidden')
+    if event.get('httpMethod') != 'POST':
+        return push_response(405, 'method_not_allowed')
+    if headers.get('content-encoding', '').lower() != 'aesgcm':
+        return push_response(415, 'unsupported_encoding')
+    try:
+        body = event['body']
+        if not isinstance(body, str) or len(body) > PUSH_MAX_BODY_LENGTH:
+            raise ValueError('Invalid body')
+        if event.get('isBase64Encoded') is not True:
+            raise ValueError('Expected binary body encoded as base64')
+        ciphertext = base64.b64decode(body, validate=True)
+        payload = decrypt_push(headers, ciphertext)
+    except Exception as exc:
+        log_error('PUSH DECRYPT', exc)
+        return push_response(400, 'invalid_push')
+    try:
+        result = process_rt_push(payload)
+    except (ValueError, KeyError, TypeError) as exc:
+        log_error('PUSH DATA', exc)
+        return push_response(400, 'invalid_data')
+    except Exception as exc:
+        log_error('PUSH CALLBACK', exc)
+        return push_response(502, 'callback_failed')
+    print('PUSH RESULT:', result)
+    return push_response(200, result)
+
+
 # Точка входа
+
+
+def is_push_request(event, headers):
+    return ('httpMethod' in event and
+            (headers.get('content-encoding', '').lower() in ('aesgcm', 'aes128gcm')
+             or 'push_secret' in (event.get('queryStringParameters') or {})))
 
 
 def handler(event, context):
     if not isinstance(event, dict):
         return {"error": "Invalid request"}
     try:
+        headers = {str(k).lower(): v for k, v in (event.get('headers') or {}).items()}
+        if is_push_request(event, headers):
+            return handle_rt_push(event, headers)
         if "request_type" in event:
             return handle_smart_home(event)
-        if "session" in event:
-            return handle_dialog(event)
         return {"error": "Unsupported request"}
     except Exception as exc:
         log_error("UNHANDLED", exc)

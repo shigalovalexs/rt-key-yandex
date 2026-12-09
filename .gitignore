@@ -1,3 +1,5 @@
-*.zip
-.env
-rt_config.json
+__pycache__/
+.venv/
+rt-env.json
+rt-push-credentials.json
+*.har
